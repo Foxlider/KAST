@@ -1,6 +1,7 @@
 ﻿@using Microsoft.AspNetCore.SignalR.Client
+@using Microsoft.Extensions.DependencyInjection
 @using KAST.Core.Events
-@inject IServerInstanceService ServerService
+@inject IServiceScopeFactory ScopeFactory
 @inject NavigationManager Nav
 @inject IConfiguration Configuration
 @implements IAsyncDisposable
@@ -57,7 +58,13 @@
     }
 
     private async Task RefreshAsync()
-        => _servers = await ServerService.GetAllInstancesAsync();
+    {
+        // Use a fresh scope so navigation/status-event refreshes do not overlap
+        // page actions on the circuit-scoped DbContext (#113).
+        await using var scope = ScopeFactory.CreateAsyncScope();
+        var serverService = scope.ServiceProvider.GetRequiredService<IServerInstanceService>();
+        _servers = await serverService.GetAllInstancesAsync();
+    }
 
     // Preserve any app path base (e.g. /kast) when targeting the monitoring hub.
     private Uri GetMonitoringHubUrl()
