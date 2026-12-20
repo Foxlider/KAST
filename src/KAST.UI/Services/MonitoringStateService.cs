@@ -36,8 +36,6 @@ public sealed class MonitoringStateService : IAsyncDisposable
     // ── Notification ─────────────────────────────────────────────────────────
     public event Action? OnDataChanged;
 
-    private readonly IMonitoringService _monitoring;
-    private readonly IServerInstanceService _serverInstances;
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly HealthCheckService _healthChecks;
     private CancellationTokenSource? _cts;
@@ -45,10 +43,8 @@ public sealed class MonitoringStateService : IAsyncDisposable
     private bool _started;
     private bool _disposed;
 
-    public MonitoringStateService(IMonitoringService monitoring, IServerInstanceService serverInstances, IServiceScopeFactory scopeFactory, HealthCheckService healthChecks)
+    public MonitoringStateService(IServiceScopeFactory scopeFactory, HealthCheckService healthChecks)
     {
-        _monitoring = monitoring;
-        _serverInstances = serverInstances;
         _scopeFactory = scopeFactory;
         _healthChecks = healthChecks;
     }
@@ -93,28 +89,39 @@ public sealed class MonitoringStateService : IAsyncDisposable
         }
         catch { ApiStatus = HealthStatus.Unhealthy; }
 
-        // DB connectivity check
+        // Resolve the monitoring services from a fresh scope for every poll.
+        // The circuit-scoped DbContext is shared with UI actions (Save/Start/Stop),
+        // so polling on it would overlap their SaveChangesAsync calls (#113).
         try
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<KastDbContext>();
-            IsDbOk = await db.Database.CanConnectAsync(ct);
-        }
-        catch { IsDbOk = false; }
+            var monitoring = scope.ServiceProvider.GetRequiredService<IMonitoringService>();
+            var serverInstances = scope.ServiceProvider.GetRequiredService<IServerInstanceService>();
 
-        // Metrics fetch
-        try
-        {
-            HostMetrics = await _monitoring.GetHostMetricsAsync(ct);
-            var all = await _serverInstances.GetAllInstancesAsync(ct);
-            Instances = all.Where(s => s.Status != ServerInstanceStatus.Stopped).ToList();
-            var allMetrics = await _monitoring.GetAllInstanceMetricsAsync(ct);
-            InstanceMetrics = allMetrics.ToDictionary(m => m.ServerInstanceId);
-            IsMonitoringOk = true;
+            // DB connectivity check
+            try
+            {
+                IsDbOk = await db.Database.CanConnectAsync(ct);
+            }
+            catch { IsDbOk = false; }
+
+            // Metrics fetch
+            try
+            {
+                HostMetrics = await monitoring.GetHostMetricsAsync(ct);
+                var all = await serverInstances.GetAllInstancesAsync(ct);
+                Instances = all.Where(s => s.Status != ServerInstanceStatus.Stopped).ToList();
+                var allMetrics = await monitoring.GetAllInstanceMetricsAsync(ct);
+                InstanceMetrics = allMetrics.ToDictionary(m => m.ServerInstanceId);
+                IsMonitoringOk = true;
+            }
+            catch (OperationCanceledException) { return; }
+            catch (ObjectDisposedException) { return; }
+            catch { IsMonitoringOk = false; return; }
         }
         catch (OperationCanceledException) { return; }
         catch (ObjectDisposedException) { return; }
-        catch { IsMonitoringOk = false; return; }
 
         // Append to history
         var label = DateTime.Now.ToString("HH:mm:ss");
